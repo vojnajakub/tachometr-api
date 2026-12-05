@@ -60,41 +60,6 @@ async def solve_image_captcha(image_bytes: bytes) -> str:
     raise TimeoutError("Vyprsel limit pro vyreseni CAPTCHA")
 
 
-async def solve_recaptcha(sitekey: str, page_url: str) -> str:
-    if not TWOCAPTCHA_KEY:
-        raise RuntimeError("Chybi promenna TWOCAPTCHA_API_KEY v Railway")
-
-    async with httpx.AsyncClient(timeout=90) as client:
-        res = await client.post(
-            "https://2captcha.com/in.php",
-            data={
-                "key": TWOCAPTCHA_KEY,
-                "method": "userrecaptcha",
-                "googlekey": sitekey,
-                "pageurl": page_url,
-                "json": 1,
-            },
-        )
-        data = res.json()
-        if data.get("status") != 1:
-            raise RuntimeError(f"2Captcha reCAPTCHA chyba: {data}")
-        captcha_id = data["request"]
-
-        for _ in range(36):
-            await asyncio.sleep(3.0)
-            poll = await client.get(
-                "https://2captcha.com/res.php",
-                params={"key": TWOCAPTCHA_KEY, "action": "get", "id": captcha_id, "json": 1},
-            )
-            p_data = poll.json()
-            if p_data.get("status") == 1:
-                return p_data["request"].strip()
-            if p_data.get("request") != "CAPCHA_NOT_READY":
-                raise RuntimeError(f"2Captcha reCAPTCHA vysledek: {p_data}")
-
-    raise TimeoutError("Vyprsel limit pro reCAPTCHA")
-
-
 def parse_cz_date(raw: str) -> str | None:
     m = re.search(r"(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4})", raw)
     if not m:
@@ -123,6 +88,32 @@ async def inspect_page(page) -> dict:
             "visible": await el.is_visible(),
         })
 
+    buttons_info = []
+    all_btns = page.locator("button, input[type='submit'], input[type='button']")
+    for i in range(await all_btns.count()):
+        el = all_btns.nth(i)
+        tag = await el.evaluate("e => e.tagName")
+        label = (await el.inner_text()) if tag == "BUTTON" else (await el.get_attribute("value"))
+        buttons_info.append({
+            "tag": tag,
+            "type": await el.get_attribute("type"),
+            "id": await el.get_attribute("id"),
+            "text": (label or "").strip(),
+            "visible": await el.is_visible(),
+        })
+
+    images_info = []
+    all_imgs = page.locator("img")
+    for i in range(await all_imgs.count()):
+        el = all_imgs.nth(i)
+        src = (await el.get_attribute("src")) or ""
+        images_info.append({
+            "id": await el.get_attribute("id"),
+            "alt": await el.get_attribute("alt"),
+            "src": src[:120],
+            "visible": await el.is_visible(),
+        })
+
     iframes_info = []
     all_iframes = page.locator("iframe")
     for i in range(await all_iframes.count()):
@@ -133,7 +124,60 @@ async def inspect_page(page) -> dict:
             "visible": await fr.is_visible(),
         })
 
-    return {"inputs": inputs_info, "iframes": iframes_info}
+    forms_html = []
+    all_forms = page.locator("form")
+    for i in range(await all_forms.count()):
+        f = all_forms.nth(i)
+        forms_html.append((await f.inner_html())[:2500])
+
+    body_text = (await page.locator("body").inner_text())[:1000]
+
+    return {
+        "url": page.url,
+        "title": await page.title(),
+        "body_text": body_text,
+        "inputs": inputs_info,
+        "buttons": buttons_info,
+        "images": images_info,
+        "iframes": iframes_info,
+        "forms_html": forms_html,
+    }
+
+
+async def open_browser_page(p):
+    browser = await p.chromium.launch(
+        headless=True,
+        args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+    )
+    context = await browser.new_context(
+        locale="cs-CZ",
+        viewport={"width": 1280, "height": 900},
+        user_agent=(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+    )
+    page = await context.new_page()
+    return browser, page
+
+
+@app.get("/inspect")
+async def inspect_endpoint():
+    async with async_playwright() as p:
+        browser, page = await open_browser_page(p)
+        try:
+            await page.goto(
+                "https://www.kontrolatachometru.cz/",
+                wait_until="domcontentloaded",
+                timeout=25000,
+            )
+            await asyncio.sleep(2.0)
+            return await inspect_page(page)
+        except Exception as e:
+            return JSONResponse(status_code=502, content={"detail": str(e)})
+        finally:
+            await browser.close()
 
 
 async def run_scrape(vin: str, protokol: str) -> dict:
@@ -141,27 +185,14 @@ async def run_scrape(vin: str, protokol: str) -> dict:
     protokol = protokol.strip().upper()
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=True,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-        )
-        context = await browser.new_context(
-            locale="cs-CZ",
-            viewport={"width": 1280, "height": 900},
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-        )
-        page = await context.new_page()
-
+        browser, page = await open_browser_page(p)
         try:
             await page.goto(
                 "https://www.kontrolatachometru.cz/",
                 wait_until="domcontentloaded",
                 timeout=25000,
             )
+            await asyncio.sleep(1.5)
 
             value_selector = (
                 "input:visible:not([type='hidden']):not([type='submit'])"
@@ -169,17 +200,15 @@ async def run_scrape(vin: str, protokol: str) -> dict:
                 ":not([type='checkbox']):not([type='radio'])"
             )
             value_inputs = page.locator(value_selector)
-            await value_inputs.first.wait_for(state="visible", timeout=15000)
-
             count = await value_inputs.count()
+
             if count < 2:
-                debug = await inspect_page(page)
                 return {
                     "vin": vin,
                     "cislo_protokolu": protokol,
                     "records": [],
                     "detail": f"Nalezeno jen {count} vstupnich poli",
-                    "debug": debug,
+                    "debug": await inspect_page(page),
                 }
 
             vin_el = None
@@ -212,11 +241,19 @@ async def run_scrape(vin: str, protokol: str) -> dict:
                 elif captcha_el is None:
                     captcha_el = el
 
+            if vin_el is None or protokol_el is None:
+                return {
+                    "vin": vin,
+                    "cislo_protokolu": protokol,
+                    "records": [],
+                    "detail": "Nepodarilo se namapovat pole VIN a Protokol",
+                    "debug": await inspect_page(page),
+                }
+
             await vin_el.fill(vin)
             await protokol_el.fill(protokol)
             await asyncio.sleep(0.5)
 
-            # Znovu overime, zda se po vyplneni VIN neobjevilo 3. pole
             if captcha_el is None and await value_inputs.count() >= 3:
                 captcha_el = value_inputs.nth(2)
 
@@ -231,37 +268,16 @@ async def run_scrape(vin: str, protokol: str) -> dict:
                         "img[src*='captcha' i]:visible, img[src^='data:image']:visible"
                     ).first
                 if await captcha_img.count() == 0:
-                    debug = await inspect_page(page)
                     return {
                         "vin": vin,
                         "cislo_protokolu": protokol,
                         "records": [],
-                        "detail": "Chybi obrazek CAPTCHA pro 3. pole",
-                        "debug": debug,
+                        "detail": "Chybi obrazek CAPTCHA",
+                        "debug": await inspect_page(page),
                     }
                 img_bytes = await captcha_img.screenshot()
                 captcha_text = await solve_image_captcha(img_bytes)
                 await captcha_el.fill(captcha_text)
-            else:
-                # 2 textova pole -> overime Altcha / checkbox nebo reCAPTCHA
-                sitekey_el = page.locator("[data-sitekey]").first
-                checkbox_el = form.locator("input[type='checkbox']:visible, .altcha-checkbox").first
-
-                if await sitekey_el.count() > 0:
-                    sitekey = await sitekey_el.get_attribute("data-sitekey")
-                    if sitekey:
-                        token = await solve_recaptcha(sitekey, page.url)
-                        await page.evaluate(
-                            """(tok) => {
-                                document.querySelectorAll('[name="g-recaptcha-response"]').forEach(el => {
-                                    el.value = tok;
-                                });
-                            }""",
-                            token,
-                        )
-                elif await checkbox_el.count() > 0:
-                    await checkbox_el.click()
-                    await asyncio.sleep(4.0)
 
             submit_btn = form.locator(
                 "button[type='submit']:visible, input[type='submit']:visible, button:visible"
