@@ -101,22 +101,53 @@ async def run_scrape(vin: str, protokol: str) -> dict:
                 wait_until="domcontentloaded",
                 timeout=25000,
             )
-            await page.wait_for_selector("form input", timeout=15000)
-            await asyncio.sleep(1.0)
 
-            visible_inputs = page.locator("form input:visible")
-            count = await visible_inputs.count()
+            text_inputs = page.locator(
+                "form input[type='text']:visible, form input:not([type]):visible"
+            )
+            await text_inputs.first.wait_for(state="visible", timeout=15000)
+
+            count = await text_inputs.count()
             if count < 3:
-                title = await page.title()
-                raise RuntimeError(f"Nalezeno jen {count} viditelnych poli ve formulari (titulek: {title})")
+                raise RuntimeError(f"Nalezeno jen {count} viditelnych textovych poli")
 
-            # Vyplneni VIN, cisla protokolu a vyfoceni CAPTCHA
-            await visible_inputs.nth(0).fill(vin)
-            await visible_inputs.nth(1).fill(protokol)
+            vin_el = None
+            protokol_el = None
+            captcha_el = None
+            unassigned = []
 
-            captcha_img = page.locator("form img:visible").first
+            for i in range(count):
+                el = text_inputs.nth(i)
+                meta = " ".join([
+                    (await el.get_attribute("name")) or "",
+                    (await el.get_attribute("id")) or "",
+                    (await el.get_attribute("placeholder")) or "",
+                ]).lower()
+
+                if "vin" in meta and vin_el is None:
+                    vin_el = el
+                elif any(k in meta for k in ["protokol", "protocol", "cislo"]) and protokol_el is None:
+                    protokol_el = el
+                elif any(k in meta for k in ["captcha", "kod", "code", "overov"]) and captcha_el is None:
+                    captcha_el = el
+                else:
+                    unassigned.append(el)
+
+            for el in unassigned:
+                if vin_el is None:
+                    vin_el = el
+                elif protokol_el is None:
+                    protokol_el = el
+                elif captcha_el is None:
+                    captcha_el = el
+
+            form = vin_el.locator("xpath=ancestor::form[1]")
+            captcha_img = form.locator(
+                "img[src*='captcha' i]:visible, img[src^='data:image']:visible, img:visible"
+            ).first
+
             if await captcha_img.count() == 0:
-                captcha_img = page.locator("img[src*='captcha' i], img[src*='Captcha' i], img[src^='data:image']").first
+                captcha_img = page.locator("img[src*='captcha' i]:visible, img[src^='data:image']:visible").first
 
             if await captcha_img.count() == 0:
                 raise RuntimeError("Na strance nebyl nalezen obrazek CAPTCHA")
@@ -124,37 +155,54 @@ async def run_scrape(vin: str, protokol: str) -> dict:
             img_bytes = await captcha_img.screenshot()
             captcha_text = await solve_image_captcha(img_bytes)
 
-            await visible_inputs.nth(2).fill(captcha_text)
+            await vin_el.fill(vin)
+            await protokol_el.fill(protokol)
+            await captcha_el.fill(captcha_text)
 
-            submit_btn = page.locator("form button[type='submit'], form input[type='submit'], form button").first
-            await submit_btn.click()
+            submit_btn = form.locator(
+                "button[type='submit']:visible, input[type='submit']:visible, button:visible"
+            ).first
+            if await submit_btn.count() > 0:
+                await submit_btn.click()
+            else:
+                await captcha_el.press("Enter")
 
-            await asyncio.sleep(3.0)
-            await page.wait_for_load_state("domcontentloaded", timeout=15000)
+            # Pockame na vysledkovou tabulku nebo chybovou hlasku (max 10 s)
+            for _ in range(20):
+                await asyncio.sleep(0.5)
+                if await page.locator("table td").count() > 0:
+                    break
+                body_now = await page.locator("body").inner_text()
+                if any(w in body_now.lower() for w in ["nesprávn", "neplatn", "nenalezen", "opsaný"]):
+                    break
 
             records = []
             rows = await page.locator("table tr").all()
             for row in rows:
-                cells = [c.strip() for c in await row.all_inner_texts()]
+                cells = [c.strip() for c in await row.locator("td").all_inner_texts()]
                 if len(cells) < 2:
                     continue
-                row_text = " | ".join(cells)
-                datum = parse_cz_date(row_text)
-                if not datum:
-                    continue
 
+                datum = None
                 km_val = None
                 typ = None
+
                 for cell in cells:
                     clean = cell.replace("\xa0", " ").strip()
-                    if "km" in clean.lower() or re.fullmatch(r"[\d\s]{1,9}", clean):
+                    if not clean:
+                        continue
+                    if datum is None and parse_cz_date(clean):
+                        datum = parse_cz_date(clean)
+                    elif km_val is None and re.fullmatch(r"[\d\s]{1,9}(\s*km)?", clean, flags=re.I):
                         candidate = parse_km(clean)
                         if candidate is not None and candidate >= 0:
                             km_val = candidate
-                    elif any(k in clean.lower() for k in ["pravidel", "eviden", "opakovan", "emis"]):
+                    elif typ is None and any(
+                        k in clean.lower() for k in ["pravidel", "eviden", "opakovan", "emis", "technick"]
+                    ):
                         typ = clean
 
-                if km_val is not None:
+                if datum and km_val is not None:
                     records.append({
                         "datum": datum,
                         "km": km_val,
